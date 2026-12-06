@@ -20,7 +20,7 @@ resource "google_compute_backend_service" "app" {
 
   name                  = "ws-${each.key}-backend"
   load_balancing_scheme = "EXTERNAL_MANAGED"
-  security_policy       = google_compute_security_policy.this.id
+  # security_policy       = google_compute_security_policy.this.id
 
   backend {
     group = google_compute_region_network_endpoint_group.app[each.key].id
