@@ -133,7 +133,7 @@ jobs:
           terraform_version: ${{ env.TERRAFORM_VERSION }}
           terraform_wrapper: false
       - if: steps.gate.outputs.run == 'true'
-        run: terraform init -backend-config="bucket=$TF_STATE_BUCKET"
+        run: terraform init -lock=false -backend-config="bucket=$TF_STATE_BUCKET"
       # The planner can only read the state bucket, so it cannot take the lock.
       - if: steps.gate.outputs.run == 'true'
         run: terraform plan -lock=false -no-color -out=tfplan
