@@ -1,0 +1,145 @@
+name: Apply
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+# Shared with destroy.yml; a running apply or destroy is never cancelled.
+concurrency:
+  group: infra-root
+  cancel-in-progress: false
+
+env:
+  TERRAFORM_VERSION: "1.15.2"
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+  TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+  TF_VAR_alert_channel: ${{ vars.GCP_ALERT_CHANNEL }}
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  CLOUDSDK_CORE_PROJECT: ${{ vars.GCP_PROJECT_ID }}
+
+jobs:
+  plan:
+    name: Terraform plan (main)
+    runs-on: ubuntu-24.04
+    environment: plan
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PLANNER }}
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - run: terraform init -backend-config="bucket=$TF_STATE_BUCKET"
+      - name: Plan
+        id: plan
+        run: |
+          code=0
+          terraform plan -lock=false -no-color -detailed-exitcode -out=tfplan > /dev/null || code=$?
+          [ "$code" -eq 1 ] && exit 1
+          terraform show -no-color tfplan > plan.txt
+          rm -f tfplan
+          echo "changes=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Plan to approve"
+            echo '```text'
+            head -c 900000 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: Terraform apply
+    needs: plan
+    if: needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-24.04
+    environment: infrastructure
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_TERRAFORM }}
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - run: terraform init -backend-config="bucket=$TF_STATE_BUCKET"
+      - name: Plan
+        run: terraform plan -no-color -out=tfplan
+      - name: Apply that plan
+        run: terraform apply -no-color tfplan
+
+  certificate:
+    name: DNS records and certificate
+    needs: [plan, apply]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.apply.result != 'failure' }}
+    runs-on: ubuntu-24.04
+    environment: plan
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PLANNER }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - run: terraform init -backend-config="bucket=$TF_STATE_BUCKET"
+      - name: DNS records to create by hand in Cloudflare
+        id: dns
+        run: |
+          ip="$(terraform output -raw load_balancer_ip)"
+          cert="$(terraform output -raw certificate)"
+          echo "cert=$cert" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Cloudflare DNS records"
+            echo "Load balancer IP: \`$ip\`"
+            echo
+            echo "| Type | Name | Value | Proxy |"
+            echo "|---|---|---|---|"
+            terraform output -json dns_records | jq -r '.[] |
+              "| \(.type) | `\(.name)` | `\(.value)` | \(if .proxied then "proxied" else "DNS only" end) |"'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # Pending until the two CNAME records exist; that is expected on the first apply, so it only warns.
+      - name: Wait for the certificate
+        env:
+          CERT: ${{ steps.dns.outputs.cert }}
+        run: |
+          state=""
+          for attempt in $(seq 1 30); do
+            state="$(gcloud certificate-manager certificates describe "$CERT" \
+              --location=global --format='value(managed.state)')"
+            echo "Attempt $attempt: $state"
+            [ "$state" = "ACTIVE" ] && { echo "Certificate $CERT is ACTIVE." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+            sleep 30
+          done
+          gcloud certificate-manager certificates describe "$CERT" --location=global \
+            --format='yaml(managed.state,managed.authorizationAttemptInfo,managed.provisioningIssue)'
+          msg="Certificate $CERT is $state, not ACTIVE. It stays pending until the DNS-only CNAME records above exist in Cloudflare; then it usually turns ACTIVE within minutes. Re-run this workflow to check again."
+          echo "::warning::$msg"
+          echo "**$msg**" >> "$GITHUB_STEP_SUMMARY"

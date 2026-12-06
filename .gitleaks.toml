@@ -1,0 +1,7 @@
+# gitleaks configuration: the built-in rule set, unchanged. If a false positive
+# appears, add a narrow allowlist entry with a comment; never allowlist whole
+# directories.
+title = "infra-websec gitleaks config"
+
+[extend]
+useDefault = true

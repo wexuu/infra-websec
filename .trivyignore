@@ -1,0 +1,5 @@
+# Trivy exceptions. Empty on purpose.
+# Add one line per ID only when a finding truly cannot be fixed, with the
+# reason above it and an expiry date:
+#   # Reason: <why it does not affect us>, approved by <name> on <date>
+#   CVE-2026-00000 exp:2026-12-31

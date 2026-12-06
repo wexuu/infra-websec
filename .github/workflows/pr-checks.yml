@@ -1,0 +1,215 @@
+name: PR checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TERRAFORM_VERSION: "1.15.2"
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+
+jobs:
+  validate:
+    name: Terraform (fmt + validate)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive
+      - name: Validate the root
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: Validate the bootstrap
+        working-directory: modules/00_bootstrap
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+  trivy:
+    name: IaC (Trivy config scan)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: >-
+          docker run --rm -v "$PWD:/work:ro" "$TRIVY_IMAGE"
+          config /work --severity HIGH,CRITICAL --exit-code 1
+          --ignorefile /work/.trivyignore
+
+  gitleaks:
+    name: Secrets (gitleaks)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: >-
+          docker run --rm --user "$(id -u):$(id -g)"
+          -v "$PWD:/repo" "$GITLEAKS_IMAGE"
+          git /repo --config /repo/.gitleaks.toml --redact --no-banner --verbose
+
+  semgrep:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install semgrep==1.185.0
+      - run: semgrep scan --error --metrics=off --config p/github-actions
+
+  plan:
+    name: Terraform plan
+    runs-on: ubuntu-24.04
+    environment: plan
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      plan: ${{ steps.text.outputs.plan }}
+      summary: ${{ steps.text.outputs.summary }}
+      note: ${{ steps.gate.outputs.note }}
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+      TF_VAR_alert_channel: ${{ vars.GCP_ALERT_CHANNEL }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+    steps:
+      # Fork and Dependabot runs cannot obtain cloud credentials; the job then passes with a note.
+      - name: Can this PR be planned?
+        id: gate
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          if [ "$HEAD_REPO" = "$THIS_REPO" ] && [ "$ACTOR" != "dependabot[bot]" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            note="Plan skipped: fork and Dependabot PRs get no cloud access. A maintainer can push the branch to this repository to get a plan."
+            echo "::notice::$note"
+            echo "$note" >> "$GITHUB_STEP_SUMMARY"
+            echo "note=$note" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: steps.gate.outputs.run == 'true'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PLANNER }}
+      - if: steps.gate.outputs.run == 'true'
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - if: steps.gate.outputs.run == 'true'
+        run: terraform init -backend-config="bucket=$TF_STATE_BUCKET"
+      # The planner can only read the state bucket, so it cannot take the lock.
+      - if: steps.gate.outputs.run == 'true'
+        run: terraform plan -lock=false -no-color -out=tfplan
+      # Text only (sensitive values show as "(sensitive value)"); the binary plan is never uploaded.
+      - name: Plan text
+        id: text
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          terraform show -no-color tfplan > plan.txt
+          rm -f tfplan
+          {
+            echo '### Terraform plan'
+            echo '```text'
+            head -c 200000 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          summary="$(grep -m 1 -E '^(Plan: |No changes\.)' plan.txt || echo 'Plan summary line not found.')"
+          echo "summary=$summary" >> "$GITHUB_OUTPUT"
+          # Env values above ~128 KB cannot be passed to a process; the comment needs at most 60000 bytes.
+          echo "plan=$(head -c 61000 plan.txt | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+  comment:
+    name: Results comment
+    needs: [validate, trivy, gitleaks, semgrep, plan]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      RESULTS: ${{ toJSON(needs) }}
+      PLAN_B64: ${{ needs.plan.outputs.plan }}
+      PLAN_SUMMARY: ${{ needs.plan.outputs.summary }}
+      PLAN_NOTE: ${{ needs.plan.outputs.note }}
+    steps:
+      - name: Build and post the results comment
+        run: |
+          marker='<!-- infra-pr-checks-results -->'
+          max_plan=60000
+          names='{"validate":"Terraform (fmt + validate)","trivy":"IaC (Trivy config scan)",
+            "gitleaks":"Secrets (gitleaks)","semgrep":"SAST (Semgrep)","plan":"Terraform plan"}'
+          rows="$(jq -r --argjson names "$names" '. as $r | $names | to_entries[] |
+            ($r[.key].result // "missing") as $res |
+            "| \(.value) | \({"success":"pass","failure":"FAIL"}[$res] // $res) |"
+          ' <<<"$RESULTS")"
+
+          printf '%s' "$PLAN_B64" | base64 -d > plan.txt 2>/dev/null || : > plan.txt
+          if [ -s plan.txt ]; then
+            summary="${PLAN_SUMMARY:-Plan summary line not found.}"
+            # Keep the comment below GitHub's 65536-character limit; cut at a line end.
+            if [ "$(wc -c < plan.txt)" -gt "$max_plan" ]; then
+              head -c "$max_plan" plan.txt | sed '$d' > plan.cut
+              printf '\n... truncated: the full plan is in the job summary of "Terraform plan".\n' >> plan.cut
+              mv plan.cut plan.txt
+            fi
+            sed -i 's/~~~~/~ ~ ~ ~/g' plan.txt
+            details="$(printf '<details><summary>Full plan</summary>\n\n~~~~text\n%s\n~~~~\n</details>' "$(cat plan.txt)")"
+          else
+            summary="${PLAN_NOTE:-No plan available (the plan job did not finish).}"
+            details=""
+          fi
+
+          body="$(printf '%s\n### PR checks for %s\n\n| Check | Result |\n|---|---|\n%s\n\n**%s**\n\n%s\n' \
+            "$marker" "${SHA:0:7}" "$rows" "$summary" "$details")"
+          printf '%s\n' "$body" >> "$GITHUB_STEP_SUMMARY"
+
+          id="$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" \
+            | head -n 1)" || id=""
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -f body="$body" >/dev/null \
+              || echo "::warning::Could not update the comment (read-only token on fork or Dependabot PRs)."
+          else
+            gh api -X POST "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null \
+              || echo "::warning::Could not post the comment (read-only token on fork or Dependabot PRs)."
+          fi

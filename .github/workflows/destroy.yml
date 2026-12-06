@@ -1,0 +1,57 @@
+name: Destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "destroy everything" to delete the root (database included). The bootstrap stays.'
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: infra-root
+  cancel-in-progress: false
+
+jobs:
+  wrong-confirmation:
+    name: Confirmation text did not match
+    if: inputs.confirm != 'destroy everything'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - run: |
+          echo "::error::Nothing was destroyed. Type exactly: destroy everything"
+          exit 1
+
+  destroy:
+    name: Terraform destroy
+    # Compared here, so the typed text never reaches a shell.
+    if: inputs.confirm == 'destroy everything'
+    runs-on: ubuntu-24.04
+    environment: destroy
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      TF_VAR_project_id: ${{ vars.GCP_PROJECT_ID }}
+      TF_VAR_alert_channel: ${{ vars.GCP_ALERT_CHANNEL }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_TERRAFORM }}
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.15.2"
+          terraform_wrapper: false
+      - run: terraform init -backend-config="bucket=$TF_STATE_BUCKET"
+      - run: terraform plan -destroy -no-color -out=destroy.tfplan
+      - run: terraform apply -no-color destroy.tfplan
